@@ -408,6 +408,7 @@ func injectECSStatsTags(proxy *api.AgentServiceConnectProxyConfig, taskMeta awsu
 	}
 
 	tags = append(tags, "ecs_task_id="+taskMeta.TaskID())
+	proxy.Config = maps.Clone(proxy.Config)
 	proxy.Config[envoyStatsTagsConfigKey] = tags
 }
 

@@ -109,6 +109,22 @@ func TestInjectECSStatsTags(t *testing.T) {
 		injectECSStatsTags(proxy, newTaskMeta)
 		require.Equal(t, []string{"ecs_task_id=new-task-id"}, proxy.Config[envoyStatsTagsConfigKey])
 	})
+
+	t.Run("keeps registrations isolated from the source config", func(t *testing.T) {
+		sourceConfig := map[string]interface{}{
+			envoyStatsTagsConfigKey: []string{"existing=tag"},
+		}
+		firstProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		injectECSStatsTags(firstProxy, taskMeta)
+
+		secondProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		secondTaskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/second-task"}
+		injectECSStatsTags(secondProxy, secondTaskMeta)
+
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=abcdef"}, firstProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=second-task"}, secondProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag"}, sourceConfig[envoyStatsTagsConfigKey])
+	})
 }
 
 // TestConstructProxyRegistrationCopiesServiceMetaAndTags verifies proxy mutations do not alter the service registration.

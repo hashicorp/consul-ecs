@@ -61,6 +61,123 @@ func TestConfigValidation(t *testing.T) {
 	})
 }
 
+// TestInjectECSStatsTags verifies task ID injection, existing-tag preservation, and nil handling.
+func TestInjectECSStatsTags(t *testing.T) {
+	taskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"}
+	tests := []struct {
+		name     string
+		config   map[string]interface{}
+		expected []string
+	}{
+		{
+			name:     "nil config",
+			expected: []string{"ecs_task_id=abcdef"},
+		},
+		{
+			name: "string tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []string{"existing=tag"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
+		{
+			name: "interface tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"existing=tag", 123},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			proxy := &api.AgentServiceConnectProxyConfig{Config: test.config}
+			injectECSStatsTags(proxy, taskMeta)
+			require.Equal(t, test.expected, proxy.Config[envoyStatsTagsConfigKey])
+		})
+	}
+
+	t.Run("nil proxy", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			injectECSStatsTags(nil, taskMeta)
+		})
+	})
+
+	t.Run("uses current task ID", func(t *testing.T) {
+		proxy := &api.AgentServiceConnectProxyConfig{}
+		newTaskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/new-task-id"}
+		injectECSStatsTags(proxy, newTaskMeta)
+		require.Equal(t, []string{"ecs_task_id=new-task-id"}, proxy.Config[envoyStatsTagsConfigKey])
+	})
+
+	t.Run("keeps registrations isolated from the source config", func(t *testing.T) {
+		sourceConfig := map[string]interface{}{
+			envoyStatsTagsConfigKey: []string{"existing=tag"},
+		}
+		firstProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		injectECSStatsTags(firstProxy, taskMeta)
+
+		secondProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		secondTaskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/second-task"}
+		injectECSStatsTags(secondProxy, secondTaskMeta)
+
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=abcdef"}, firstProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=second-task"}, secondProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag"}, sourceConfig[envoyStatsTagsConfigKey])
+	})
+}
+
+// TestConstructProxyRegistrationCopiesServiceMetaAndTags verifies proxy mutations do not alter the service registration.
+func TestConstructProxyRegistrationCopiesServiceMetaAndTags(t *testing.T) {
+	serviceMeta := map[string]string{"owner": "team-a"}
+	serviceTags := []string{"app", "production"}
+	serviceRegistration := &api.CatalogRegistration{
+		Service: &api.AgentService{
+			ID:      "service-id",
+			Service: "service-name",
+			Meta:    serviceMeta,
+			Tags:    serviceTags,
+		},
+	}
+	cmd := Command{config: &config.Config{
+		Proxy: &config.AgentServiceConnectProxyConfig{},
+	}}
+
+	proxyRegistration := cmd.constructProxyRegistration(
+		serviceRegistration,
+		awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"},
+		"cluster-arn",
+	)
+	proxyRegistration.Service.Meta["owner"] = "team-b"
+	proxyRegistration.Service.Tags[0] = "changed"
+
+	require.Equal(t, map[string]string{"owner": "team-a"}, serviceRegistration.Service.Meta)
+	require.Equal(t, []string{"app", "production"}, serviceRegistration.Service.Tags)
+}
+
+// TestConstructProxyRegistrationWithNilProxyConfig verifies a missing proxy config gets safe defaults and the task tag.
+func TestConstructProxyRegistrationWithNilProxyConfig(t *testing.T) {
+	cmd := Command{config: &config.Config{}}
+	serviceRegistration := &api.CatalogRegistration{
+		Service: &api.AgentService{
+			ID:      "service-id",
+			Service: "service-name",
+		},
+	}
+
+	proxyRegistration := cmd.constructProxyRegistration(
+		serviceRegistration,
+		awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"},
+		"cluster-arn",
+	)
+
+	require.NotNil(t, cmd.config.Proxy)
+	require.Equal(t, config.DefaultPublicListenerPort, cmd.config.Proxy.GetPublicListenerPort())
+	require.NotNil(t, proxyRegistration.Service.Proxy)
+	require.Equal(t, config.DefaultPublicListenerPort, proxyRegistration.Service.Port)
+	require.Equal(t, "ecs_task_id=abcdef", proxyRegistration.Service.Proxy.Config[envoyStatsTagsConfigKey].([]string)[0])
+}
+
 // Note: this test cannot currently run in parallel with other tests
 // because it sets environment variables (e.g. ECS metadata URI and Consul's HTTP addr)
 // that could not be shared if another test were to run in parallel.
@@ -81,6 +198,7 @@ func TestRun(t *testing.T) {
 		serviceName                 string
 		expServiceName              string
 		proxyPort                   int
+		proxyStatsTags              []string
 		healthSyncContainers        []string
 		expectedDataplaneConfigJSON string
 		skipServerWatch             bool
@@ -136,6 +254,11 @@ func TestRun(t *testing.T) {
 			skipServerWatch: true,
 			tags:            []string{"tag1", "tag2"},
 			expTags:         []string{"tag1", "tag2"},
+		},
+		// The registered proxy should retain this configured tag and add its ECS task ID.
+		"service with existing Envoy stats tags": {
+			skipServerWatch: true,
+			proxyStatsTags:  []string{"custom_tag=custom_value"},
 		},
 		"service with additional metadata": {
 			skipServerWatch:   true,
@@ -214,6 +337,11 @@ func TestRun(t *testing.T) {
 				c.expUpstreams[i].DestinationPartition = expectedPartition
 				c.expUpstreams[i].DestinationNamespace = expectedNamespace
 			}
+			expectedStatsTags := make([]interface{}, 0, len(c.proxyStatsTags)+1)
+			for _, tag := range c.proxyStatsTags {
+				expectedStatsTags = append(expectedStatsTags, tag)
+			}
+			expectedStatsTags = append(expectedStatsTags, "ecs_task_id=abcdef")
 
 			var srvConfig testutil.ServerConfigCallback
 			if c.consulLogin.Enabled {
@@ -274,6 +402,13 @@ func TestRun(t *testing.T) {
 			_, serverGRPCPort := testutil.GetHostAndPortFromAddress(server.GRPCAddr)
 			_, serverHTTPPort := testutil.GetHostAndPortFromAddress(server.HTTPAddr)
 
+			var proxyStatsTagConfig map[string]interface{}
+			if c.proxyStatsTags != nil {
+				proxyStatsTagConfig = map[string]interface{}{
+					envoyStatsTagsConfigKey: c.proxyStatsTags,
+				}
+			}
+
 			consulEcsConfig := &config.Config{
 				LogLevel:             "DEBUG",
 				BootstrapDir:         envoyBootstrapDir,
@@ -292,6 +427,7 @@ func TestRun(t *testing.T) {
 				Proxy: &config.AgentServiceConnectProxyConfig{
 					PublicListenerPort: c.proxyPort,
 					Upstreams:          c.upstreams,
+					Config:             proxyStatsTagConfig,
 				},
 				Service: config.ServiceRegistration{
 					Name: c.serviceName,
@@ -383,7 +519,10 @@ func TestRun(t *testing.T) {
 					DestinationServiceName: expectedServiceName,
 					DestinationServiceID:   expServiceID,
 					LocalServicePort:       c.servicePort,
-					Upstreams:              c.expUpstreams,
+					Config: map[string]interface{}{
+						envoyStatsTagsConfigKey: expectedStatsTags,
+					},
+					Upstreams: c.expUpstreams,
 				},
 				ServiceMeta: expectedTaskMeta,
 				ServiceTags: expectedTags,
@@ -740,6 +879,10 @@ func TestGateway(t *testing.T) {
 					Passing: 1,
 					Warning: 1,
 				},
+			}
+			// Even gateways without a configured proxy receive the automatic task ID tag.
+			expectedService.ServiceProxy.Config = map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"ecs_task_id=abcdef"},
 			}
 
 			if c.expLanAddress != "" {

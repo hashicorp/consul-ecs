@@ -155,6 +155,8 @@ func TestConstructProxyRegistrationWithNilProxyConfig(t *testing.T) {
 		"cluster-arn",
 	)
 
+	require.NotNil(t, cmd.config.Proxy)
+	require.Equal(t, config.DefaultPublicListenerPort, cmd.config.Proxy.GetPublicListenerPort())
 	require.NotNil(t, proxyRegistration.Service.Proxy)
 	require.Equal(t, config.DefaultPublicListenerPort, proxyRegistration.Service.Port)
 	require.Equal(t, "ecs_task_id=abcdef", proxyRegistration.Service.Proxy.Config[envoyStatsTagsConfigKey].([]string)[0])

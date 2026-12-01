@@ -288,6 +288,7 @@ func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogReg
 	proxyConfig := c.config.Proxy
 	if proxyConfig == nil {
 		proxyConfig = &config.AgentServiceConnectProxyConfig{}
+		c.config.Proxy = proxyConfig
 	}
 	consulProxyConfig := proxyConfig.ToConsulType()
 	if consulProxyConfig == nil {

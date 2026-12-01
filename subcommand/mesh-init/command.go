@@ -6,12 +6,14 @@ package meshinit
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +48,7 @@ type Command struct {
 const (
 	dataplaneConfigFileName = "consul-dataplane.json"
 	caCertFileName          = "consul-grpc-ca-cert.pem"
+	envoyStatsTagsConfigKey = "envoy_stats_tags"
 )
 
 func (c *Command) Run(args []string) int {
@@ -282,16 +285,28 @@ func (c *Command) constructServiceRegistration(taskMeta awsutil.ECSTaskMeta, clu
 
 // constructProxyRegistration returns the proxy registration request body.
 func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogRegistration, taskMeta awsutil.ECSTaskMeta, clusterARN string) *api.CatalogRegistration {
+	proxyConfig := c.config.Proxy
+	if proxyConfig == nil {
+		proxyConfig = &config.AgentServiceConnectProxyConfig{}
+	}
+	consulProxyConfig := proxyConfig.ToConsulType()
+	if consulProxyConfig == nil {
+		consulProxyConfig = &api.AgentServiceConnectProxyConfig{}
+	}
+
 	proxySvcID, proxySvcName := makeProxySvcIDAndName(serviceRegistration.Service.ID, serviceRegistration.Service.Service)
+	// The service and proxy are separate catalog registrations. They are not mutated
+	// independently today, but sharing Meta or Tags would let future changes to either
+	// registration affect the other.
 	proxyService := &api.AgentService{
 		ID:                proxySvcID,
 		Service:           proxySvcName,
 		Kind:              api.ServiceKindConnectProxy,
 		Address:           taskMeta.NodeIP(),
-		Port:              c.config.Proxy.GetPublicListenerPort(),
-		Meta:              serviceRegistration.Service.Meta,
-		Tags:              serviceRegistration.Service.Tags,
-		Proxy:             c.config.Proxy.ToConsulType(),
+		Port:              proxyConfig.GetPublicListenerPort(),
+		Meta:              maps.Clone(serviceRegistration.Service.Meta),
+		Tags:              slices.Clone(serviceRegistration.Service.Tags),
+		Proxy:             consulProxyConfig,
 		Partition:         serviceRegistration.Service.Partition,
 		Namespace:         serviceRegistration.Service.Namespace,
 		Weights:           serviceRegistration.Service.Weights,
@@ -299,12 +314,13 @@ func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogReg
 		Locality:          serviceRegistration.Service.Locality,
 	}
 
-	proxyService.Proxy.DestinationServiceID = serviceRegistration.Service.ID
-	proxyService.Proxy.DestinationServiceName = serviceRegistration.Service.Service
-	proxyService.Proxy.LocalServicePort = serviceRegistration.Service.Port
+	consulProxyConfig.DestinationServiceID = serviceRegistration.Service.ID
+	consulProxyConfig.DestinationServiceName = serviceRegistration.Service.Service
+	consulProxyConfig.LocalServicePort = serviceRegistration.Service.Port
+	injectECSStatsTags(consulProxyConfig, taskMeta)
 
-	if c.config.TransparentProxy.Enabled {
-		proxyService.Proxy.Mode = api.ProxyModeTransparent
+	if c.config.TransparentProxyEnabled() {
+		consulProxyConfig.Mode = api.ProxyModeTransparent
 		proxyService.TaggedAddresses = serviceRegistration.Service.TaggedAddresses
 	}
 
@@ -326,6 +342,10 @@ func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta
 		"task-arn": taskMeta.TaskARN,
 		"source":   "consul-ecs",
 	}, c.config.Gateway.Meta)
+	if gatewaySvc.Proxy == nil {
+		gatewaySvc.Proxy = &api.AgentServiceConnectProxyConfig{}
+	}
+	injectECSStatsTags(gatewaySvc.Proxy, taskMeta)
 
 	switch c.config.Gateway.Kind {
 	case api.ServiceKindMeshGateway:
@@ -363,6 +383,31 @@ func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta
 	}
 
 	return c.constructCatalogRegistrationPayload(gatewaySvc, taskMeta, clusterARN)
+}
+
+func injectECSStatsTags(proxy *api.AgentServiceConnectProxyConfig, taskMeta awsutil.ECSTaskMeta) {
+	if proxy == nil {
+		return
+	}
+	if proxy.Config == nil {
+		// Consul's proxy Config is an open JSON passthrough; the specific tag value remains a string slice.
+		proxy.Config = make(map[string]interface{})
+	}
+
+	var tags []string
+	switch existing := proxy.Config[envoyStatsTagsConfigKey].(type) {
+	case []string:
+		tags = append(tags, existing...)
+	case []interface{}:
+		for _, value := range existing {
+			if tag, ok := value.(string); ok {
+				tags = append(tags, tag)
+			}
+		}
+	}
+
+	tags = append(tags, "ecs_task_id="+taskMeta.TaskID())
+	proxy.Config[envoyStatsTagsConfigKey] = tags
 }
 
 func (c *Command) constructCatalogRegistrationPayload(service *api.AgentService, taskMeta awsutil.ECSTaskMeta, clusterARN string) *api.CatalogRegistration {

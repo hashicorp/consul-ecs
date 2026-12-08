@@ -87,6 +87,20 @@ func TestInjectECSStatsTags(t *testing.T) {
 			},
 			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
 		},
+		{
+			name: "replaces configured ecs_task_id tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []string{"ecs_task_id=stale", "existing=tag", "ECS_Task_ID=upper", " ecs_task_id =spaced", "ecs_task_id_suffix=keep"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id_suffix=keep", "ecs_task_id=abcdef"},
+		},
+		{
+			name: "replaces configured ecs_task_id interface tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"Ecs_Task_Id=stale", "existing=tag", "ecs_task_id"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
 	}
 
 	for _, test := range tests {

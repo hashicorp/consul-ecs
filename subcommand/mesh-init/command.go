@@ -49,6 +49,7 @@ const (
 	dataplaneConfigFileName = "consul-dataplane.json"
 	caCertFileName          = "consul-grpc-ca-cert.pem"
 	envoyStatsTagsConfigKey = "envoy_stats_tags"
+	ecsTaskIDStatsTagName   = "ecs_task_id"
 )
 
 func (c *Command) Run(args []string) int {
@@ -396,18 +397,28 @@ func injectECSStatsTags(proxy *api.AgentServiceConnectProxyConfig, taskMeta awsu
 	}
 
 	var tags []string
+	keep := func(tag string) {
+		// Consul lowercases stats tag names, so a configured ECS_Task_ID would collide with ours.
+		name, _, _ := strings.Cut(tag, "=")
+		if !strings.EqualFold(strings.TrimSpace(name), ecsTaskIDStatsTagName) {
+			tags = append(tags, tag)
+		}
+	}
 	switch existing := proxy.Config[envoyStatsTagsConfigKey].(type) {
 	case []string:
-		tags = append(tags, existing...)
+		for _, tag := range existing {
+			keep(tag)
+		}
 	case []interface{}:
 		for _, value := range existing {
 			if tag, ok := value.(string); ok {
-				tags = append(tags, tag)
+				keep(tag)
 			}
 		}
 	}
 
-	tags = append(tags, "ecs_task_id="+taskMeta.TaskID())
+	// Any configured ecs_task_id was dropped above, so Envoy gets exactly one, carrying this task's ID.
+	tags = append(tags, ecsTaskIDStatsTagName+"="+taskMeta.TaskID())
 	proxy.Config = maps.Clone(proxy.Config)
 	proxy.Config[envoyStatsTagsConfigKey] = tags
 }

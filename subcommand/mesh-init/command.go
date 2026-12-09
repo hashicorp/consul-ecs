@@ -6,12 +6,14 @@ package meshinit
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +48,12 @@ type Command struct {
 const (
 	dataplaneConfigFileName = "consul-dataplane.json"
 	caCertFileName          = "consul-grpc-ca-cert.pem"
+	envoyStatsTagsConfigKey = "envoy_stats_tags"
+	ecsTaskIDStatsTagName   = "ecs_task_id"
 )
+
+// proxyDefaultsLookupTimeout bounds the best-effort proxy-defaults read; the Consul API client has no overall timeout.
+var proxyDefaultsLookupTimeout = 10 * time.Second
 
 func (c *Command) Run(args []string) int {
 	if len(args) > 0 {
@@ -109,11 +116,12 @@ func (c *Command) realRun() error {
 	}
 
 	var serviceRegistration, proxyRegistration *api.CatalogRegistration
+	centralStatsTags := c.fetchCentralStatsTags(consulClient)
 	if c.config.Gateway != nil && c.config.Gateway.Kind != "" {
-		proxyRegistration = c.constructGatewayProxyRegistration(taskMeta, clusterARN)
+		proxyRegistration = c.constructGatewayProxyRegistration(taskMeta, clusterARN, centralStatsTags)
 	} else {
 		serviceRegistration = c.constructServiceRegistration(taskMeta, clusterARN)
-		proxyRegistration = c.constructProxyRegistration(serviceRegistration, taskMeta, clusterARN)
+		proxyRegistration = c.constructProxyRegistration(serviceRegistration, taskMeta, clusterARN, centralStatsTags)
 	}
 
 	if serviceRegistration != nil {
@@ -281,17 +289,30 @@ func (c *Command) constructServiceRegistration(taskMeta awsutil.ECSTaskMeta, clu
 }
 
 // constructProxyRegistration returns the proxy registration request body.
-func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogRegistration, taskMeta awsutil.ECSTaskMeta, clusterARN string) *api.CatalogRegistration {
+func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogRegistration, taskMeta awsutil.ECSTaskMeta, clusterARN string, centralStatsTags []string) *api.CatalogRegistration {
+	proxyConfig := c.config.Proxy
+	if proxyConfig == nil {
+		proxyConfig = &config.AgentServiceConnectProxyConfig{}
+		c.config.Proxy = proxyConfig
+	}
+	consulProxyConfig := proxyConfig.ToConsulType()
+	if consulProxyConfig == nil {
+		consulProxyConfig = &api.AgentServiceConnectProxyConfig{}
+	}
+
 	proxySvcID, proxySvcName := makeProxySvcIDAndName(serviceRegistration.Service.ID, serviceRegistration.Service.Service)
+	// The service and proxy are separate catalog registrations. They are not mutated
+	// independently today, but sharing Meta or Tags would let future changes to either
+	// registration affect the other.
 	proxyService := &api.AgentService{
 		ID:                proxySvcID,
 		Service:           proxySvcName,
 		Kind:              api.ServiceKindConnectProxy,
 		Address:           taskMeta.NodeIP(),
-		Port:              c.config.Proxy.GetPublicListenerPort(),
-		Meta:              serviceRegistration.Service.Meta,
-		Tags:              serviceRegistration.Service.Tags,
-		Proxy:             c.config.Proxy.ToConsulType(),
+		Port:              proxyConfig.GetPublicListenerPort(),
+		Meta:              maps.Clone(serviceRegistration.Service.Meta),
+		Tags:              slices.Clone(serviceRegistration.Service.Tags),
+		Proxy:             consulProxyConfig,
 		Partition:         serviceRegistration.Service.Partition,
 		Namespace:         serviceRegistration.Service.Namespace,
 		Weights:           serviceRegistration.Service.Weights,
@@ -299,19 +320,20 @@ func (c *Command) constructProxyRegistration(serviceRegistration *api.CatalogReg
 		Locality:          serviceRegistration.Service.Locality,
 	}
 
-	proxyService.Proxy.DestinationServiceID = serviceRegistration.Service.ID
-	proxyService.Proxy.DestinationServiceName = serviceRegistration.Service.Service
-	proxyService.Proxy.LocalServicePort = serviceRegistration.Service.Port
+	consulProxyConfig.DestinationServiceID = serviceRegistration.Service.ID
+	consulProxyConfig.DestinationServiceName = serviceRegistration.Service.Service
+	consulProxyConfig.LocalServicePort = serviceRegistration.Service.Port
+	injectECSStatsTags(consulProxyConfig, taskMeta, centralStatsTags)
 
-	if c.config.TransparentProxy.Enabled {
-		proxyService.Proxy.Mode = api.ProxyModeTransparent
+	if c.config.TransparentProxyEnabled() {
+		consulProxyConfig.Mode = api.ProxyModeTransparent
 		proxyService.TaggedAddresses = serviceRegistration.Service.TaggedAddresses
 	}
 
 	return c.constructCatalogRegistrationPayload(proxyService, taskMeta, clusterARN)
 }
 
-func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta, clusterARN string) *api.CatalogRegistration {
+func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta, clusterARN string, centralStatsTags []string) *api.CatalogRegistration {
 	serviceName := c.constructServiceName(taskMeta.Family)
 
 	taskID := taskMeta.TaskID()
@@ -326,6 +348,10 @@ func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta
 		"task-arn": taskMeta.TaskARN,
 		"source":   "consul-ecs",
 	}, c.config.Gateway.Meta)
+	if gatewaySvc.Proxy == nil {
+		gatewaySvc.Proxy = &api.AgentServiceConnectProxyConfig{}
+	}
+	injectECSStatsTags(gatewaySvc.Proxy, taskMeta, centralStatsTags)
 
 	switch c.config.Gateway.Kind {
 	case api.ServiceKindMeshGateway:
@@ -363,6 +389,113 @@ func (c *Command) constructGatewayProxyRegistration(taskMeta awsutil.ECSTaskMeta
 	}
 
 	return c.constructCatalogRegistrationPayload(gatewaySvc, taskMeta, clusterARN)
+}
+
+// fetchCentralStatsTags returns envoy_stats_tags from proxy-defaults/global, or nil when the
+// task's proxy config sets its own. Failures are logged and never block registration.
+func (c *Command) fetchCentralStatsTags(consulClient *api.Client) []string {
+	if _, ok := c.localProxyConfig()[envoyStatsTagsConfigKey]; ok {
+		return nil
+	}
+
+	// proxy-defaults/global exists once per admin partition and only in the default namespace, which is
+	// where Consul reads it from when merging central config. The client already scopes requests to the
+	// task's partition, so only the namespace needs overriding. The namespace may come from the config or
+	// from CONSUL_NAMESPACE (api.NewClient falls back to it); on CE neither is set and no ns is sent.
+	// Consul references (hashicorp/consul):
+	//   - agent/grpc-external/services/dataplane/get_envoy_bootstrap_params.go: merges central config
+	//     into the proxy registration via configentry.MergeNodeServiceWithCentralConfig.
+	//   - agent/consul/state/config_entry.go (readDiscoveryChainConfigEntriesTxn): proxy-defaults looked up
+	//     with structs.DefaultEnterpriseMetaInPartition(...) and keyed by PartitionOrDefault().
+	//   - agent/configentry/merge_service_config.go (MergeServiceConfig): mergo.Merge only fills missing
+	//     Proxy.Config keys, which is why the registration's envoy_stats_tags would hide the central ones.
+	opts := &api.QueryOptions{}
+	if c.config.ClientConfig().Namespace != "" || os.Getenv(api.HTTPNamespaceEnvName) != "" {
+		opts.Namespace = "default"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), proxyDefaultsLookupTimeout)
+	defer cancel()
+	entry, _, err := consulClient.ConfigEntries().Get(api.ProxyDefaults, api.ProxyConfigGlobal, opts.WithContext(ctx))
+	if err != nil {
+		if isConfigEntryNotFoundError(err) {
+			c.log.Debug("no proxy-defaults entry; no central envoy_stats_tags to inherit")
+		} else {
+			c.log.Warn("unable to read proxy-defaults; registering without central envoy_stats_tags", "error", err)
+		}
+		return nil
+	}
+	proxyDefaults, ok := entry.(*api.ProxyConfigEntry)
+	if !ok {
+		return nil
+	}
+	tags := statsTagsFromConfigValue(proxyDefaults.Config[envoyStatsTagsConfigKey])
+	if len(tags) > 0 {
+		c.log.Debug("inheriting envoy_stats_tags from proxy-defaults", "tags", tags)
+	}
+	return tags
+}
+
+func (c *Command) localProxyConfig() map[string]interface{} {
+	if c.config.IsGateway() {
+		if c.config.Gateway.Proxy != nil {
+			return c.config.Gateway.Proxy.Config
+		}
+		return nil
+	}
+	if c.config.Proxy != nil {
+		return c.config.Proxy.Config
+	}
+	return nil
+}
+
+func statsTagsFromConfigValue(value interface{}) []string {
+	switch tags := value.(type) {
+	case string:
+		// Consul's config entry decoding collapses one-element lists to a scalar.
+		return []string{tags}
+	case []string:
+		return slices.Clone(tags)
+	case []interface{}:
+		result := make([]string, 0, len(tags))
+		for _, v := range tags {
+			if tag, ok := v.(string); ok {
+				result = append(result, tag)
+			}
+		}
+		return result
+	}
+	return nil
+}
+
+// injectECSStatsTags appends this task's ecs_task_id to envoy_stats_tags. centralStatsTags seed the list
+// when the proxy config has none, since setting the key here stops Consul merging in proxy-defaults.
+func injectECSStatsTags(proxy *api.AgentServiceConnectProxyConfig, taskMeta awsutil.ECSTaskMeta, centralStatsTags []string) {
+	if proxy == nil {
+		return
+	}
+	if proxy.Config == nil {
+		// Consul's proxy Config is an open JSON passthrough; the specific tag value remains a string slice.
+		proxy.Config = make(map[string]interface{})
+	}
+
+	source, ok := proxy.Config[envoyStatsTagsConfigKey]
+	if !ok {
+		source = centralStatsTags
+	}
+
+	var tags []string
+	for _, tag := range statsTagsFromConfigValue(source) {
+		// Consul lowercases stats tag names, so a configured ECS_Task_ID would collide with ours.
+		name, _, _ := strings.Cut(tag, "=")
+		if !strings.EqualFold(strings.TrimSpace(name), ecsTaskIDStatsTagName) {
+			tags = append(tags, tag)
+		}
+	}
+
+	// Any configured ecs_task_id was dropped above, so Envoy gets exactly one, carrying this task's ID.
+	tags = append(tags, ecsTaskIDStatsTagName+"="+taskMeta.TaskID())
+	proxy.Config = maps.Clone(proxy.Config)
+	proxy.Config[envoyStatsTagsConfigKey] = tags
 }
 
 func (c *Command) constructCatalogRegistrationPayload(service *api.AgentService, taskMeta awsutil.ECSTaskMeta, clusterARN string) *api.CatalogRegistration {

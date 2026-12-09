@@ -6,6 +6,9 @@ package meshinit
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,6 +64,348 @@ func TestConfigValidation(t *testing.T) {
 	})
 }
 
+// TestInjectECSStatsTags verifies exactly one ecs_task_id is appended, configured or proxy-defaults tags are kept, and nil input is safe.
+func TestInjectECSStatsTags(t *testing.T) {
+	taskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"}
+	tests := []struct {
+		name        string
+		config      map[string]interface{}
+		centralTags []string
+		expected    []string
+	}{
+		{
+			name:     "nil config",
+			expected: []string{"ecs_task_id=abcdef"},
+		},
+		{
+			name: "string tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []string{"existing=tag"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
+		{
+			name: "interface tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"existing=tag", 123},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
+		{
+			// Consul lowercases tag names, so any case or padding of ecs_task_id is a duplicate; ecs_task_id_suffix is not.
+			name: "replaces configured ecs_task_id tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []string{"ecs_task_id=stale", "existing=tag", "ECS_Task_ID=upper", " ecs_task_id =spaced", "ecs_task_id_suffix=keep"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id_suffix=keep", "ecs_task_id=abcdef"},
+		},
+		{
+			// A bare "ecs_task_id" (Envoy gives it the value "1") collides by name too.
+			name: "replaces configured ecs_task_id interface tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"Ecs_Task_Id=stale", "existing=tag", "ecs_task_id"},
+			},
+			expected: []string{"existing=tag", "ecs_task_id=abcdef"},
+		},
+		{
+			// proxy-defaults may itself carry an ecs_task_id; the task's own ID must still win.
+			name:        "inherits central tags when config has none",
+			centralTags: []string{"env=prod", "ecs_task_id=central"},
+			expected:    []string{"env=prod", "ecs_task_id=abcdef"},
+		},
+		{
+			// Consul's config decoding returns a one-element list as a plain string.
+			name: "single tag stored as a scalar string",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: "env=prod",
+			},
+			expected: []string{"env=prod", "ecs_task_id=abcdef"},
+		},
+		{
+			// Matches Consul's merge: a key set on the registration hides the proxy-defaults value.
+			name: "configured tags take precedence over central tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []string{"team=a"},
+			},
+			centralTags: []string{"env=prod"},
+			expected:    []string{"team=a", "ecs_task_id=abcdef"},
+		},
+		{
+			// An explicit empty list is a deliberate opt-out of proxy-defaults tags, as in Consul's merge.
+			name: "explicitly empty configured tags ignore central tags",
+			config: map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{},
+			},
+			centralTags: []string{"env=prod"},
+			expected:    []string{"ecs_task_id=abcdef"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			proxy := &api.AgentServiceConnectProxyConfig{Config: test.config}
+			injectECSStatsTags(proxy, taskMeta, test.centralTags)
+			require.Equal(t, test.expected, proxy.Config[envoyStatsTagsConfigKey])
+		})
+	}
+
+	t.Run("nil proxy", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			injectECSStatsTags(nil, taskMeta, nil)
+		})
+	})
+
+	t.Run("uses current task ID", func(t *testing.T) {
+		proxy := &api.AgentServiceConnectProxyConfig{}
+		newTaskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/new-task-id"}
+		injectECSStatsTags(proxy, newTaskMeta, nil)
+		require.Equal(t, []string{"ecs_task_id=new-task-id"}, proxy.Config[envoyStatsTagsConfigKey])
+	})
+
+	t.Run("keeps registrations isolated from the source config", func(t *testing.T) {
+		sourceConfig := map[string]interface{}{
+			envoyStatsTagsConfigKey: []string{"existing=tag"},
+		}
+		firstProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		injectECSStatsTags(firstProxy, taskMeta, nil)
+
+		secondProxy := &api.AgentServiceConnectProxyConfig{Config: sourceConfig}
+		secondTaskMeta := awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/second-task"}
+		injectECSStatsTags(secondProxy, secondTaskMeta, nil)
+
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=abcdef"}, firstProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag", "ecs_task_id=second-task"}, secondProxy.Config[envoyStatsTagsConfigKey])
+		require.Equal(t, []string{"existing=tag"}, sourceConfig[envoyStatsTagsConfigKey])
+	})
+}
+
+// TestConstructProxyRegistrationCopiesServiceMetaAndTags verifies proxy mutations do not alter the service registration.
+func TestConstructProxyRegistrationCopiesServiceMetaAndTags(t *testing.T) {
+	serviceMeta := map[string]string{"owner": "team-a"}
+	serviceTags := []string{"app", "production"}
+	serviceRegistration := &api.CatalogRegistration{
+		Service: &api.AgentService{
+			ID:      "service-id",
+			Service: "service-name",
+			Meta:    serviceMeta,
+			Tags:    serviceTags,
+		},
+	}
+	cmd := Command{config: &config.Config{
+		Proxy: &config.AgentServiceConnectProxyConfig{},
+	}}
+
+	proxyRegistration := cmd.constructProxyRegistration(
+		serviceRegistration,
+		awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"},
+		"cluster-arn",
+		nil,
+	)
+	proxyRegistration.Service.Meta["owner"] = "team-b"
+	proxyRegistration.Service.Tags[0] = "changed"
+
+	require.Equal(t, map[string]string{"owner": "team-a"}, serviceRegistration.Service.Meta)
+	require.Equal(t, []string{"app", "production"}, serviceRegistration.Service.Tags)
+}
+
+// TestConstructProxyRegistrationWithNilProxyConfig verifies a missing proxy config gets safe defaults and the task tag.
+func TestConstructProxyRegistrationWithNilProxyConfig(t *testing.T) {
+	cmd := Command{config: &config.Config{}}
+	serviceRegistration := &api.CatalogRegistration{
+		Service: &api.AgentService{
+			ID:      "service-id",
+			Service: "service-name",
+		},
+	}
+
+	proxyRegistration := cmd.constructProxyRegistration(
+		serviceRegistration,
+		awsutil.ECSTaskMeta{TaskARN: "arn:aws:ecs:us-east-1:123456789:task/test/abcdef"},
+		"cluster-arn",
+		nil,
+	)
+
+	require.NotNil(t, cmd.config.Proxy)
+	require.Equal(t, config.DefaultPublicListenerPort, cmd.config.Proxy.GetPublicListenerPort())
+	require.NotNil(t, proxyRegistration.Service.Proxy)
+	require.Equal(t, config.DefaultPublicListenerPort, proxyRegistration.Service.Port)
+	require.Equal(t, "ecs_task_id=abcdef", proxyRegistration.Service.Proxy.Config[envoyStatsTagsConfigKey].([]string)[0])
+}
+
+// TestFetchCentralStatsTags verifies proxy-defaults lookup, local precedence, and that failures never block registration.
+func TestFetchCentralStatsTags(t *testing.T) {
+	_, cfg := testutil.ConsulServer(t, nil)
+	consulClient, err := api.NewClient(cfg)
+	require.NoError(t, err)
+
+	newCmd := func(proxyConfig map[string]interface{}) *Command {
+		return &Command{
+			log:    hclog.NewNullLogger(),
+			config: &config.Config{Proxy: &config.AgentServiceConnectProxyConfig{Config: proxyConfig}},
+		}
+	}
+
+	t.Run("no proxy-defaults entry", func(t *testing.T) {
+		require.Nil(t, newCmd(nil).fetchCentralStatsTags(consulClient))
+	})
+
+	_, _, err = consulClient.ConfigEntries().Set(&api.ProxyConfigEntry{
+		Kind:   api.ProxyDefaults,
+		Name:   api.ProxyConfigGlobal,
+		Config: map[string]interface{}{envoyStatsTagsConfigKey: []string{"env=prod", "region=us"}},
+	}, nil)
+	require.NoError(t, err)
+
+	t.Run("proxy-defaults tags", func(t *testing.T) {
+		require.Equal(t, []string{"env=prod", "region=us"}, newCmd(nil).fetchCentralStatsTags(consulClient))
+	})
+
+	// Consul stores a one-element list as a scalar; it must still come back as a tag list.
+	t.Run("single proxy-defaults tag", func(t *testing.T) {
+		_, _, err := consulClient.ConfigEntries().Set(&api.ProxyConfigEntry{
+			Kind:   api.ProxyDefaults,
+			Name:   api.ProxyConfigGlobal,
+			Config: map[string]interface{}{envoyStatsTagsConfigKey: []string{"env=prod"}},
+		}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"env=prod"}, newCmd(nil).fetchCentralStatsTags(consulClient))
+	})
+
+	// The lookup is skipped entirely, since Consul would ignore proxy-defaults tags here anyway.
+	t.Run("task config sets its own tags", func(t *testing.T) {
+		cmd := newCmd(map[string]interface{}{envoyStatsTagsConfigKey: []string{"team=a"}})
+		require.Nil(t, cmd.fetchCentralStatsTags(consulClient))
+	})
+
+	// A failed lookup degrades to ecs_task_id only and must not block registration.
+	t.Run("consul unreachable", func(t *testing.T) {
+		unreachable, err := api.NewClient(&api.Config{Address: "127.0.0.1:1"})
+		require.NoError(t, err)
+		require.Nil(t, newCmd(nil).fetchCentralStatsTags(unreachable))
+	})
+}
+
+// TestFetchCentralStatsTagsQueryScope verifies which partition and namespace the proxy-defaults lookup asks for,
+// without needing Consul Enterprise: a stub server records the request it receives.
+//
+// cfg/env set the namespace and partition the *task* lives in (e.g. team-a/part-1). proxy-defaults/global exists
+// once per partition and only in the default namespace, so the request must keep the task's partition but always
+// ask for ns=default, never the task's namespace. That is why expNamespace is "default" even when the task is in team-a.
+func TestFetchCentralStatsTagsQueryScope(t *testing.T) {
+	cases := map[string]struct {
+		cfg           *config.Config
+		env           map[string]string
+		expNamespace  string
+		expPartition  string
+		expHasNSParam bool
+	}{
+		// Consul CE rejects any ns parameter, so none may be sent.
+		"CE: no namespace or partition": {
+			cfg: &config.Config{},
+		},
+		// Without the override the lookup would search team-a, find nothing, and drop the central tags.
+		"service in a non-default namespace and partition": {
+			cfg: &config.Config{Service: config.ServiceRegistration{
+				Namespace: "team-a",
+				Partition: "part-1",
+			}},
+			expNamespace:  "default",
+			expPartition:  "part-1",
+			expHasNSParam: true,
+		},
+		// The partition must come from the task, not fall back to the default partition's proxy-defaults.
+		"service in the default namespace of a non-default partition": {
+			cfg: &config.Config{Service: config.ServiceRegistration{
+				Namespace: "default",
+				Partition: "part-1",
+			}},
+			expNamespace:  "default",
+			expPartition:  "part-1",
+			expHasNSParam: true,
+		},
+		// Gateways take namespace/partition from the gateway config rather than the service config.
+		"gateway in a non-default namespace and partition": {
+			cfg: &config.Config{Gateway: &config.GatewayRegistration{
+				Kind:      api.ServiceKindMeshGateway,
+				Namespace: "team-a",
+				Partition: "part-1",
+			}},
+			expNamespace:  "default",
+			expPartition:  "part-1",
+			expHasNSParam: true,
+		},
+		// Only env vars set: api.NewClient falls back to CONSUL_NAMESPACE/CONSUL_PARTITION when the config is empty.
+		"namespace and partition only from environment": {
+			cfg: &config.Config{},
+			env: map[string]string{
+				api.HTTPNamespaceEnvName: "team-a",
+				api.HTTPPartitionEnvName: "part-1",
+			},
+			expNamespace:  "default",
+			expPartition:  "part-1",
+			expHasNSParam: true,
+		},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range c.env {
+				t.Setenv(k, v)
+			}
+			var gotPath string
+			var gotQuery url.Values
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath, gotQuery = r.URL.Path, r.URL.Query()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"Kind":"proxy-defaults","Name":"global","Config":{"envoy_stats_tags":["env=prod"]}}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			// Built like setupConsulAPIClient, so the client's default partition/namespace are the task's.
+			clientCfg := c.cfg.ClientConfig()
+			clientCfg.Address = strings.TrimPrefix(srv.URL, "http://")
+			consulClient, err := api.NewClient(clientCfg)
+			require.NoError(t, err)
+
+			cmd := &Command{log: hclog.NewNullLogger(), config: c.cfg}
+			require.Equal(t, []string{"env=prod"}, cmd.fetchCentralStatsTags(consulClient))
+
+			require.Equal(t, "/v1/config/proxy-defaults/global", gotPath)
+			require.Equal(t, c.expHasNSParam, gotQuery.Has("ns"))
+			require.Equal(t, c.expNamespace, gotQuery.Get("ns"))
+			require.Equal(t, c.expPartition, gotQuery.Get("partition"))
+		})
+	}
+}
+
+// TestFetchCentralStatsTagsStalledServer verifies a Consul server that never answers cannot block mesh-init:
+// the lookup gives up after proxyDefaultsLookupTimeout and registration continues without central tags.
+func TestFetchCentralStatsTagsStalledServer(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	orig := proxyDefaultsLookupTimeout
+	proxyDefaultsLookupTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { proxyDefaultsLookupTimeout = orig })
+
+	consulClient, err := api.NewClient(&api.Config{Address: strings.TrimPrefix(srv.URL, "http://")})
+	require.NoError(t, err)
+	cmd := &Command{log: hclog.NewNullLogger(), config: &config.Config{}}
+
+	start := time.Now()
+	require.Nil(t, cmd.fetchCentralStatsTags(consulClient))
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
 // Note: this test cannot currently run in parallel with other tests
 // because it sets environment variables (e.g. ECS metadata URI and Consul's HTTP addr)
 // that could not be shared if another test were to run in parallel.
@@ -81,6 +426,8 @@ func TestRun(t *testing.T) {
 		serviceName                 string
 		expServiceName              string
 		proxyPort                   int
+		proxyStatsTags              []string
+		centralStatsTags            []string
 		healthSyncContainers        []string
 		expectedDataplaneConfigJSON string
 		skipServerWatch             bool
@@ -136,6 +483,31 @@ func TestRun(t *testing.T) {
 			skipServerWatch: true,
 			tags:            []string{"tag1", "tag2"},
 			expTags:         []string{"tag1", "tag2"},
+		},
+		// The registered proxy should retain this configured tag and add its ECS task ID.
+		"service with existing Envoy stats tags": {
+			skipServerWatch: true,
+			proxyStatsTags:  []string{"custom_tag=custom_value"},
+		},
+		// proxy-defaults tags would be lost once ecs_task_id is set on the registration, so mesh-init copies them in.
+		"service inheriting Envoy stats tags from proxy-defaults": {
+			skipServerWatch:  true,
+			centralStatsTags: []string{"env=prod"},
+		},
+		// Task-level tags hide proxy-defaults ones, matching Consul's own merge; mesh-init skips the lookup.
+		"service Envoy stats tags take precedence over proxy-defaults": {
+			skipServerWatch:  true,
+			proxyStatsTags:   []string{"custom_tag=custom_value"},
+			centralStatsTags: []string{"env=prod"},
+		},
+		// proxy-defaults are readable by any token; this runs the lookup with the task's login token.
+		"auth method enabled with proxy-defaults Envoy stats tags": {
+			centralStatsTags: []string{"env=prod"},
+			consulLogin: config.ConsulLogin{
+				Datacenter:    "dc1",
+				Enabled:       true,
+				IncludeEntity: true,
+			},
 		},
 		"service with additional metadata": {
 			skipServerWatch:   true,
@@ -214,6 +586,15 @@ func TestRun(t *testing.T) {
 				c.expUpstreams[i].DestinationPartition = expectedPartition
 				c.expUpstreams[i].DestinationNamespace = expectedNamespace
 			}
+			expectedStatsTags := make([]interface{}, 0, len(c.proxyStatsTags)+len(c.centralStatsTags)+1)
+			sourceStatsTags := c.proxyStatsTags
+			if sourceStatsTags == nil {
+				sourceStatsTags = c.centralStatsTags
+			}
+			for _, tag := range sourceStatsTags {
+				expectedStatsTags = append(expectedStatsTags, tag)
+			}
+			expectedStatsTags = append(expectedStatsTags, "ecs_task_id=abcdef")
 
 			var srvConfig testutil.ServerConfigCallback
 			if c.consulLogin.Enabled {
@@ -225,6 +606,15 @@ func TestRun(t *testing.T) {
 			server, cfg := testutil.ConsulServer(t, srvConfig)
 			consulClient, err := api.NewClient(cfg)
 			require.NoError(t, err)
+
+			if c.centralStatsTags != nil {
+				_, _, err := consulClient.ConfigEntries().Set(&api.ProxyConfigEntry{
+					Kind:   api.ProxyDefaults,
+					Name:   api.ProxyConfigGlobal,
+					Config: map[string]interface{}{envoyStatsTagsConfigKey: c.centralStatsTags},
+				}, nil)
+				require.NoError(t, err)
+			}
 
 			// Set up ECS container metadata server. This sets ECS_CONTAINER_METADATA_URI_V4.
 			taskMetadataResponse := &awsutil.ECSTaskMeta{
@@ -274,6 +664,13 @@ func TestRun(t *testing.T) {
 			_, serverGRPCPort := testutil.GetHostAndPortFromAddress(server.GRPCAddr)
 			_, serverHTTPPort := testutil.GetHostAndPortFromAddress(server.HTTPAddr)
 
+			var proxyStatsTagConfig map[string]interface{}
+			if c.proxyStatsTags != nil {
+				proxyStatsTagConfig = map[string]interface{}{
+					envoyStatsTagsConfigKey: c.proxyStatsTags,
+				}
+			}
+
 			consulEcsConfig := &config.Config{
 				LogLevel:             "DEBUG",
 				BootstrapDir:         envoyBootstrapDir,
@@ -292,6 +689,7 @@ func TestRun(t *testing.T) {
 				Proxy: &config.AgentServiceConnectProxyConfig{
 					PublicListenerPort: c.proxyPort,
 					Upstreams:          c.upstreams,
+					Config:             proxyStatsTagConfig,
 				},
 				Service: config.ServiceRegistration{
 					Name: c.serviceName,
@@ -383,7 +781,10 @@ func TestRun(t *testing.T) {
 					DestinationServiceName: expectedServiceName,
 					DestinationServiceID:   expServiceID,
 					LocalServicePort:       c.servicePort,
-					Upstreams:              c.expUpstreams,
+					Config: map[string]interface{}{
+						envoyStatsTagsConfigKey: expectedStatsTags,
+					},
+					Upstreams: c.expUpstreams,
 				},
 				ServiceMeta: expectedTaskMeta,
 				ServiceTags: expectedTags,
@@ -740,6 +1141,10 @@ func TestGateway(t *testing.T) {
 					Passing: 1,
 					Warning: 1,
 				},
+			}
+			// Even gateways without a configured proxy receive the automatic task ID tag.
+			expectedService.ServiceProxy.Config = map[string]interface{}{
+				envoyStatsTagsConfigKey: []interface{}{"ecs_task_id=abcdef"},
 			}
 
 			if c.expLanAddress != "" {

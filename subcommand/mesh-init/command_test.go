@@ -285,11 +285,16 @@ func TestFetchCentralStatsTags(t *testing.T) {
 	})
 }
 
-// TestFetchCentralStatsTagsQueryScope verifies the proxy-defaults lookup targets the task's partition and the
-// default namespace, without needing Consul Enterprise: a stub server records the request it receives.
+// TestFetchCentralStatsTagsQueryScope verifies which partition and namespace the proxy-defaults lookup asks for,
+// without needing Consul Enterprise: a stub server records the request it receives.
+//
+// cfg/env set the namespace and partition the *task* lives in (e.g. team-a/part-1). proxy-defaults/global exists
+// once per partition and only in the default namespace, so the request must keep the task's partition but always
+// ask for ns=default, never the task's namespace. That is why expNamespace is "default" even when the task is in team-a.
 func TestFetchCentralStatsTagsQueryScope(t *testing.T) {
 	cases := map[string]struct {
 		cfg           *config.Config
+		env           map[string]string
 		expNamespace  string
 		expPartition  string
 		expHasNSParam bool
@@ -298,7 +303,7 @@ func TestFetchCentralStatsTagsQueryScope(t *testing.T) {
 		"CE: no namespace or partition": {
 			cfg: &config.Config{},
 		},
-		// Without ns=default the lookup would search team-a, find nothing, and drop the central tags.
+		// Without the override the lookup would search team-a, find nothing, and drop the central tags.
 		"service in a non-default namespace and partition": {
 			cfg: &config.Config{Service: config.ServiceRegistration{
 				Namespace: "team-a",
@@ -329,10 +334,24 @@ func TestFetchCentralStatsTagsQueryScope(t *testing.T) {
 			expPartition:  "part-1",
 			expHasNSParam: true,
 		},
+		// Only env vars set: api.NewClient falls back to CONSUL_NAMESPACE/CONSUL_PARTITION when the config is empty.
+		"namespace and partition only from environment": {
+			cfg: &config.Config{},
+			env: map[string]string{
+				api.HTTPNamespaceEnvName: "team-a",
+				api.HTTPPartitionEnvName: "part-1",
+			},
+			expNamespace:  "default",
+			expPartition:  "part-1",
+			expHasNSParam: true,
+		},
 	}
 
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			for k, v := range c.env {
+				t.Setenv(k, v)
+			}
 			var gotPath string
 			var gotQuery url.Values
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +376,34 @@ func TestFetchCentralStatsTagsQueryScope(t *testing.T) {
 			require.Equal(t, c.expPartition, gotQuery.Get("partition"))
 		})
 	}
+}
+
+// TestFetchCentralStatsTagsStalledServer verifies a Consul server that never answers cannot block mesh-init:
+// the lookup gives up after proxyDefaultsLookupTimeout and registration continues without central tags.
+func TestFetchCentralStatsTagsStalledServer(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	orig := proxyDefaultsLookupTimeout
+	proxyDefaultsLookupTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { proxyDefaultsLookupTimeout = orig })
+
+	consulClient, err := api.NewClient(&api.Config{Address: strings.TrimPrefix(srv.URL, "http://")})
+	require.NoError(t, err)
+	cmd := &Command{log: hclog.NewNullLogger(), config: &config.Config{}}
+
+	start := time.Now()
+	require.Nil(t, cmd.fetchCentralStatsTags(consulClient))
+	require.Less(t, time.Since(start), 5*time.Second)
 }
 
 // Note: this test cannot currently run in parallel with other tests

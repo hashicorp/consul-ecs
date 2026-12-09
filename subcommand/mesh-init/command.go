@@ -52,6 +52,9 @@ const (
 	ecsTaskIDStatsTagName   = "ecs_task_id"
 )
 
+// proxyDefaultsLookupTimeout bounds the best-effort proxy-defaults read; the Consul API client has no overall timeout.
+var proxyDefaultsLookupTimeout = 10 * time.Second
+
 func (c *Command) Run(args []string) int {
 	if len(args) > 0 {
 		c.UI.Error(fmt.Sprintf("unexpected argument: %v", args[0]))
@@ -397,7 +400,8 @@ func (c *Command) fetchCentralStatsTags(consulClient *api.Client) []string {
 
 	// proxy-defaults/global exists once per admin partition and only in the default namespace, which is
 	// where Consul reads it from when merging central config. The client already scopes requests to the
-	// task's partition, so only the namespace needs overriding; on CE (no namespace set) no ns is sent.
+	// task's partition, so only the namespace needs overriding. The namespace may come from the config or
+	// from CONSUL_NAMESPACE (api.NewClient falls back to it); on CE neither is set and no ns is sent.
 	// Consul references (hashicorp/consul):
 	//   - agent/grpc-external/services/dataplane/get_envoy_bootstrap_params.go: merges central config
 	//     into the proxy registration via configentry.MergeNodeServiceWithCentralConfig.
@@ -406,10 +410,12 @@ func (c *Command) fetchCentralStatsTags(consulClient *api.Client) []string {
 	//   - agent/configentry/merge_service_config.go (MergeServiceConfig): mergo.Merge only fills missing
 	//     Proxy.Config keys, which is why the registration's envoy_stats_tags would hide the central ones.
 	opts := &api.QueryOptions{}
-	if c.config.ClientConfig().Namespace != "" {
+	if c.config.ClientConfig().Namespace != "" || os.Getenv(api.HTTPNamespaceEnvName) != "" {
 		opts.Namespace = "default"
 	}
-	entry, _, err := consulClient.ConfigEntries().Get(api.ProxyDefaults, api.ProxyConfigGlobal, opts)
+	ctx, cancel := context.WithTimeout(context.Background(), proxyDefaultsLookupTimeout)
+	defer cancel()
+	entry, _, err := consulClient.ConfigEntries().Get(api.ProxyDefaults, api.ProxyConfigGlobal, opts.WithContext(ctx))
 	if err != nil {
 		if isConfigEntryNotFoundError(err) {
 			c.log.Debug("no proxy-defaults entry; no central envoy_stats_tags to inherit")
